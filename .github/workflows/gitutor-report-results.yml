@@ -1,0 +1,136 @@
+name: GITutor Exercise Grading
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  grade-and-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout learner commit
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run exercise tests (JUnit XML output)
+        id: tests
+        continue-on-error: true
+        run: |
+          python -m pip install --quiet pytest
+          python -m pytest -q --junitxml=pytest-results.xml
+
+      - name: Build and send signed GITutor result payload
+        if: always()
+        env:
+          GITUTOR_API_URL: ${{ secrets.GITUTOR_API_URL }}
+          GITUTOR_PIPELINE_SECRET: ${{ secrets.GITUTOR_PIPELINE_SECRET }}
+          GITUTOR_EXERCISE_ID: ${{ vars.GITUTOR_EXERCISE_ID }}
+          GITUTOR_EXERCISE_REPO: ${{ vars.GITUTOR_EXERCISE_REPO }}
+          GITUTOR_MAX_SCORE: ${{ vars.GITUTOR_MAX_SCORE || '100' }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
+          import xml.etree.ElementTree as ET
+
+          api_url = os.environ.get("GITUTOR_API_URL", "").strip().rstrip("/")
+          secret = os.environ.get("GITUTOR_PIPELINE_SECRET", "").strip()
+          exercise_id_raw = os.environ.get("GITUTOR_EXERCISE_ID", "").strip()
+          repo_url = os.environ.get("GITUTOR_EXERCISE_REPO", "").strip()
+          max_score = float(os.environ.get("GITUTOR_MAX_SCORE", "100") or "100")
+          job_status = os.environ.get("JOB_STATUS", "success").lower()
+
+          missing = [
+              name for name, val in [
+                  ("secrets.GITUTOR_API_URL", api_url),
+                  ("secrets.GITUTOR_PIPELINE_SECRET", secret),
+                  ("vars.GITUTOR_EXERCISE_ID", exercise_id_raw),
+                  ("vars.GITUTOR_EXERCISE_REPO", repo_url),
+              ]
+              if not val
+          ]
+          if missing:
+              print(f"::warning::Skipping GITutor result reporting; missing configuration: {', '.join(missing)}")
+              sys.exit(0)
+
+          exercise_id = int(exercise_id_raw)
+          event_id = f"gh-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          test_results = []
+          run_status = "COMPLETED"
+
+          if job_status == "cancelled":
+              run_status = "CANCELLED"
+          elif not os.path.exists("pytest-results.xml"):
+              run_status = "ERRORED"
+          else:
+              tree = ET.parse("pytest-results.xml")
+              for case in tree.getroot().iter("testcase"):
+                  name = case.attrib.get("name", "unnamed_test")
+                  failure = case.find("failure")
+                  error = case.find("error")
+                  issue = failure if failure is not None else error
+                  test_results.append({
+                      "testName": name,
+                      "passed": issue is None,
+                      "errorMessage": None if issue is None else (issue.attrib.get("message") or (issue.text or "").strip())[:4000]
+                  })
+              if not test_results:
+                  run_status = "ERRORED"
+
+          payload = {
+              "eventId": event_id,
+              "runId": int(os.environ["GITHUB_RUN_ID"]),
+              "runAttempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "exerciseId": exercise_id,
+              "repositoryUrl": repo_url,
+              "forkRepositoryUrl": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}",
+              "studentGithubUsername": os.environ["GITHUB_ACTOR"],
+              "commitSha": os.environ["GITHUB_SHA"],
+              "runStatus": run_status,
+              "occurredAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          if run_status == "COMPLETED":
+              passed_count = sum(1 for t in test_results if t["passed"])
+              total_count = len(test_results)
+              payload["passedTests"] = passed_count
+              payload["totalTests"] = total_count
+              payload["score"] = round((passed_count / total_count) * max_score, 2)
+              payload["testResults"] = test_results
+
+          raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+          endpoint = f"{api_url}/api/pipeline/github-actions/results"
+
+          retry_delays = [5, 10, 15, 20, 0]
+          for attempt, delay in enumerate(retry_delays, start=1):
+              ts = str(int(time.time()))
+              sig = "sha256=" + hmac.new(secret.encode("utf-8"), ts.encode("utf-8") + b"." + raw_body, hashlib.sha256).hexdigest()
+              req = urllib.request.Request(
+                  endpoint,
+                  data=raw_body,
+                  method="POST",
+                  headers={
+                      "Content-Type": "application/json",
+                      "X-GITutor-Timestamp": ts,
+                      "X-GITutor-Signature-256": sig,
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      print(f"GITutor delivery succeeded (HTTP {resp.status}) for {event_id}")
+                      sys.exit(0)
+              except urllib.error.HTTPError as exc:
+                  print(f"Attempt {attempt}: HTTP {exc.code}", file=sys.stderr)
+                  if 400 <= exc.code < 500:
+                      sys.exit(1)
+              except Exception as exc:
+                  print(f"Attempt {attempt}: transient error: {exc}", file=sys.stderr)
+              if delay > 0:
+                  time.sleep(delay)
+
+          sys.exit(1)
+          PY
